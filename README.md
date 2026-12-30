@@ -135,14 +135,15 @@ Turn on **Cut detected commercials out of Live TV recordings** on the plugin's s
 > The settings page asks you to confirm before enabling it. If you need the originals, back them up yourself before turning this on.
 
 - **Only Live TV recordings** (files in the DVR recording folders) are cut, and only `.ts` files. Other libraries keep using skip segments.
-- **No re-encoding.** Each part of the show is stream-copied and the parts are joined, so there is no quality loss and it runs at disk speed. Cuts can only land on keyframes, so up to about one keyframe interval (usually 0.5–2 s) of a commercial can remain at each join. The show itself is never trimmed.
+- **Video is never re-encoded.** Each part of the show is stream-copied and the parts are joined, so the picture has no quality loss. Cuts can only land on keyframes, so up to about one keyframe interval (usually 0.5–2 s) of a commercial can remain at each join. The show itself is never trimmed.
+- **Audio is re-encoded once, to keep it in sync (since 2.0.1).** Audio and video frames have different lengths, so a stream-copied join always leaves a tiny gap in the audio. Players play the audio back to back, so in 2.0.0 the sound slipped a little further ahead of the picture at every join. Now, while the parts are joined, each audio track is re-encoded in its original format (AC-3, E-AC-3, AAC or MP2) at its original bitrate, and the gaps are filled with silence at the right moments. At broadcast bitrates this single re-encode is normally inaudible. Recordings that were already cut by 2.0.0 are not changed.
 - **The original is replaced in one step.** The cut copy is written to a hidden temporary file next to the recording, checked with ffprobe (its length must match the original minus the breaks), and then renamed over the original. If anything fails, the original is left untouched and the recording keeps using skip segments.
 - **Safety guards.** No cut is made if detection would remove more than **50%** of a recording or leave less than **5 minutes** (both adjustable). Recordings that someone is watching are cut later. A cut file is recorded in `cut-ledger.json` and is never analyzed or cut again.
 - **Jellyfin keeps the same item.** Watched status, metadata and artwork are kept. Jellyfin re-reads the new runtime and rebuilds trickplay and chapter images for the shorter file.
 - **Embedded closed captions** (inside the video stream) are kept. Data streams such as SCTE-35 cue messages are dropped.
 - A recording that was skipped by a guard, or failed, is not retried until the file changes. To retry it anyway, run `POST /Comskip/Analyze/{itemId}?force=true`.
 
-The cutting engine is tested on every build. Synthetic MPEG-2/AC3 and H.264/AAC recordings with known commercial blocks are cut, and the tests check that the commercials are gone, the length is correct and audio stays in sync with video.
+The cutting engine is tested on every build. Synthetic MPEG-2/AC3 and H.264/AAC recordings with known commercial blocks are cut, and the tests check that the commercials are gone and the length is correct. A sync test also checks the audio: a recording that flashes and beeps at the same instant every 5 seconds, with two audio tracks and breaks that do not fall on keyframes, is cut, and the test verifies that every beep still lands on its flash, that the audio has no gaps and that no drift builds up.
 
 ## Tuning
 
@@ -196,6 +197,7 @@ The repository owner's requests and questions, in the order they were raised dur
     - cuts use **stream copy** (lossless and fast, keyframe-accurate) rather than re-encoding.
 12. **Irreversibility warning:** the owner asked that the README state clearly that checking the *Cut* option modifies the original files in a way that cannot be recovered.
 13. **Screenshots and credits:** the owner supplied screenshots of the settings page from their own server for the README, and asked for proper credit to Comskip and FFmpeg.
+14. **Audio out of sync after cuts (2.0.1):** the owner reported that audio drifted out of sync in recordings after commercials were cut. The cause was small audio gaps at each stream-copied join. The owner approved changing decision 4 for audio only: video is still stream-copied, and audio is re-encoded once in its original format and bitrate to fill the gaps. The owner chose not to repair recordings that were already cut.
 
 Review the code before running it, as you would any third-party plugin. Bug reports and pull requests are welcome.
 
