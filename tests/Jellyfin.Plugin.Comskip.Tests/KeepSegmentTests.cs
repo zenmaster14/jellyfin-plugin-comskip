@@ -52,4 +52,19 @@ public class KeepSegmentTests
         Assert.Equal(60, shaped[0].Start);
         Assert.Equal(89, shaped[0].End);
     }
+
+    [Theory]
+    [InlineData("ac3", 448000L, 6, "ac3", "448000")]
+    [InlineData("ac3", 192000L, 2, "ac3", "192000")]
+    [InlineData("aac", 9000L, 2, "aac", "160000")]
+    [InlineData("aac", 256000L, 6, "aac", "384000")]
+    [InlineData("eac3", null, 6, "eac3", "384000")]
+    [InlineData("mp2", 256000L, 2, "mp2", "256000")]
+    [InlineData("opus", null, 2, "ac3", "192000")]
+    public void AudioKeepsBroadcastFormatAndBitRate(string codec, long? bitRate, int channels, string encoder, string expectedBitRate)
+    {
+        var (e, b) = TsCutter.ChooseAudioEncoder(new AudioStreamInfo(codec, bitRate, channels));
+        Assert.Equal(encoder, e);
+        Assert.Equal(expectedBitRate, b);
+    }
 }

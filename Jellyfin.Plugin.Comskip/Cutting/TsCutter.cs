@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Jellyfin.Plugin.Comskip.Comskip;
 using Jellyfin.Plugin.Comskip.Data;
 using Microsoft.Extensions.Logging;
@@ -22,12 +23,24 @@ public readonly record struct KeepSegment(double Start, double End)
 /// <param name="ActualSeconds">Probed output length.</param>
 public sealed record CutResult(bool Success, string? Error, double ExpectedSeconds, double ActualSeconds);
 
+/// <summary>An audio stream of the recording, so the joined audio can be re-encoded in the same format.</summary>
+/// <param name="Codec">FFmpeg codec name (e.g. ac3, aac).</param>
+/// <param name="BitRate">Bit rate in bits per second, if known.</param>
+/// <param name="Channels">Channel count, if known.</param>
+public readonly record struct AudioStreamInfo(string Codec, long? BitRate, int? Channels);
+
 /// <summary>
-/// Removes commercial breaks from an MPEG transport stream without re-encoding: every part to keep
-/// is stream-copied into its own file, then the parts are joined with FFmpeg's concat demuxer.
-/// Stream copy can only start a part on a keyframe, so each part starts at the keyframe at or before
-/// the requested time. Up to one GOP (typically 0.5-2 s) of the preceding break can remain, and
-/// show content is never lost. Has no Jellyfin dependencies so it can be tested on its own.
+/// Removes commercial breaks from an MPEG transport stream. Every part to keep is stream-copied into
+/// its own file, then the parts are joined with FFmpeg's concat demuxer.
+/// <para>Video is never re-encoded. Stream copy can only start a part on a keyframe, so each part starts
+/// at the keyframe at or before the requested time. Up to one GOP (typically 0.5-2 s) of the preceding
+/// break can remain, and show content is never lost.</para>
+/// <para>Audio is re-encoded once while joining, in its original format and at its original bit rate.
+/// Audio and video frames have different lengths, so a copied join always leaves a small gap in the
+/// audio (tens of milliseconds). Players and transcoders play audio back to back, so every gap moved
+/// the sound further ahead of the picture (fixed in 2.0.1). The re-encode fills each gap with silence
+/// at the right timestamp, keeping audio in sync after any number of joins.</para>
+/// Has no Jellyfin dependencies so it can be tested on its own.
 /// </summary>
 public sealed class TsCutter
 {
@@ -91,6 +104,84 @@ public sealed class TsCutter
             : null;
     }
 
+    /// <summary>Lists the audio streams of a file, in order.</summary>
+    /// <param name="ffprobe">ffprobe path.</param>
+    /// <param name="path">Media file.</param>
+    /// <param name="token">Cancellation token.</param>
+    /// <returns>Audio streams (empty if none or unreadable).</returns>
+    public async Task<List<AudioStreamInfo>> ProbeAudioStreamsAsync(string ffprobe, string path, CancellationToken token)
+    {
+        var (code, output) = await ProcessRunner.RunAsync(
+            ffprobe,
+            ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name,bit_rate,channels", "-of", "json", path],
+            Path.GetDirectoryName(path) ?? ".",
+            false,
+            _logger,
+            token,
+            captureAll: true).ConfigureAwait(false);
+
+        var streams = new List<AudioStreamInfo>();
+        if (code != 0)
+        {
+            return streams;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(output);
+            if (!doc.RootElement.TryGetProperty("streams", out var list))
+            {
+                return streams;
+            }
+
+            foreach (var st in list.EnumerateArray())
+            {
+                var codec = st.TryGetProperty("codec_name", out var c) ? c.GetString() ?? string.Empty : string.Empty;
+                long? bitRate = st.TryGetProperty("bit_rate", out var b) && long.TryParse(b.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var br) && br > 0 ? br : null;
+                int? channels = st.TryGetProperty("channels", out var ch) && ch.TryGetInt32(out var n) && n > 0 ? n : null;
+                streams.Add(new AudioStreamInfo(codec, bitRate, channels));
+            }
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogDebug(ex, "Could not parse ffprobe audio stream output");
+        }
+
+        return streams;
+    }
+
+    /// <summary>
+    /// Chooses the encoder and bit rate used to rebuild one audio stream: the same format and bit rate
+    /// as the broadcast where FFmpeg can encode it, otherwise AC-3, which every Jellyfin client handles.
+    /// </summary>
+    /// <param name="stream">Source stream.</param>
+    /// <returns>Encoder name and bit rate argument.</returns>
+    public static (string Encoder, string BitRate) ChooseAudioEncoder(AudioStreamInfo stream)
+    {
+        var surround = stream.Channels is > 2;
+        var (encoder, fallback) = stream.Codec switch
+        {
+            "ac3" => ("ac3", surround ? 384_000L : 192_000L),
+            "eac3" => ("eac3", surround ? 384_000L : 192_000L),
+            "aac" or "aac_latm" => ("aac", surround ? 384_000L : 160_000L),
+            "mp2" => ("mp2", 192_000L),
+            "mp3" => ("libmp3lame", 192_000L),
+            _ => ("ac3", surround ? 384_000L : 192_000L)
+        };
+
+        // Keep the broadcast bit rate, within what the encoders accept. AC-3/E-AC-3/MP2 carry their exact
+        // bit rate in every frame; for AAC ffprobe only estimates it (too low for quiet openings), so
+        // never go below a normal broadcast rate.
+        var bitRate = stream.BitRate ?? fallback;
+        if (encoder == "aac")
+        {
+            bitRate = Math.Max(bitRate, fallback);
+        }
+
+        bitRate = Math.Clamp(bitRate, 64_000L, encoder == "ac3" || encoder == "eac3" ? 640_000L : 512_000L);
+        return (encoder, bitRate.ToString(CultureInfo.InvariantCulture));
+    }
+
     /// <summary>Writes <paramref name="outputPath"/> containing only <paramref name="keeps"/> of <paramref name="inputPath"/>.</summary>
     /// <param name="ffmpeg">ffmpeg path.</param>
     /// <param name="ffprobe">ffprobe path.</param>
@@ -150,8 +241,23 @@ public sealed class TsCutter
         {
             "-hide_banner", "-nostdin", "-y", "-v", "error",
             "-f", "concat", "-safe", "0", "-i", listPath,
-            "-map", "0", "-c", "copy", "-f", "mpegts", outputPath
+            "-map", "0", "-c", "copy"
         };
+
+        // Rebuild every audio stream across the joins (see the class remarks); video stays copied.
+        var audio = await ProbeAudioStreamsAsync(ffprobe, Path.Combine(workDir, "part_000.ts"), token).ConfigureAwait(false);
+        if (audio.Count > 0)
+        {
+            concatArgs.AddRange(["-af", AudioSyncFilter]);
+            for (var i = 0; i < audio.Count; i++)
+            {
+                var (encoder, bitRate) = ChooseAudioEncoder(audio[i]);
+                var idx = i.ToString(CultureInfo.InvariantCulture);
+                concatArgs.AddRange(["-c:a:" + idx, encoder, "-b:a:" + idx, bitRate]);
+            }
+        }
+
+        concatArgs.AddRange(["-f", "mpegts", outputPath]);
         var (concatCode, concatTail) = await ProcessRunner.RunAsync(ffmpeg, concatArgs, workDir, lowPriority, _logger, token).ConfigureAwait(false);
         if (concatCode != 0 || !File.Exists(outputPath))
         {
@@ -175,6 +281,12 @@ public sealed class TsCutter
 
         return new CutResult(true, null, expected, actual);
     }
+
+    /// <summary>
+    /// Gets the audio filter that fills gaps between joined parts with silence (and trims overlaps) at
+    /// the right timestamps, so audio stays aligned with video. Gaps from 10 ms up are filled.
+    /// </summary>
+    private static string AudioSyncFilter => "aresample=async=1:min_hard_comp=0.01:first_pts=0";
 
     /// <summary>Gets the stream selection used for every part: all video, audio and subtitle streams;
     /// data streams (SCTE-35 cue messages) are dropped. Closed captions live inside the video
