@@ -67,7 +67,10 @@ public class AvSyncTests : IDisposable
         {
             var gaps = AudioGaps(output, track);
             _out.WriteLine($"{track} gaps: {string.Join(", ", gaps.Select(g => $"{g.At:0.00}s:{g.Seconds * 1000:0}ms"))}");
-            Assert.True(gaps.Count == 0, $"{track} has {gaps.Count} gap(s) in its timeline, largest {gaps.Max(g => g.Seconds) * 1000:0} ms");
+            if (gaps.Count > 0)
+            {
+                Assert.Fail($"{track} has {gaps.Count} gap(s) in its timeline, largest {gaps.Max(g => g.Seconds) * 1000:0} ms");
+            }
         }
 
         // No marker may be off, except at most two right at a join, where the leftover keyframe of
